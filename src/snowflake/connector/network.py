@@ -139,6 +139,9 @@ QUERY_IN_PROGRESS_ASYNC_CODE = "333334"  # GS code: the query is detached
 
 ID_TOKEN_EXPIRED_GS_CODE = "390110"
 SESSION_EXPIRED_GS_CODE = "390112"  # GS code: session expired. need to renew
+# Renew this long before the session token expires, so a request is never sent
+# with a token the server will reject before reading the request body.
+SESSION_TOKEN_RENEWAL_MARGIN_SECONDS = 60
 MASTER_TOKEN_NOTFOUND_GS_CODE = "390113"
 MASTER_TOKEN_EXPIRED_GS_CODE = "390114"
 MASTER_TOKEN_INVALD_GS_CODE = "390115"
@@ -351,6 +354,17 @@ class SnowflakeRestfulJsonEncoder(json.JSONEncoder):
         return super().default(o)
 
 
+def _session_token_deadline(validity_in_seconds: Any) -> float | None:
+    """Monotonic time at which a session token with this validity expires."""
+    if (
+        isinstance(validity_in_seconds, bool)
+        or not isinstance(validity_in_seconds, (int, float))
+        or validity_in_seconds <= 0
+    ):
+        return None
+    return time.monotonic() + validity_in_seconds
+
+
 class SnowflakeRestful:
     """Snowflake Restful class."""
 
@@ -378,6 +392,7 @@ class SnowflakeRestful:
             )
         self._session_manager = session_manager
         self._lock_token = Lock()
+        self._lock_renew = Lock()
 
         # OCSP mode. FEATURE_OCSP_MODE is process-global. A later default
         # (OCSP off) client does not overwrite a non-default already stored.
@@ -502,6 +517,8 @@ class SnowflakeRestful:
                 },
             )
 
+        self._renew_session_if_expiring()
+
         if client == "sfsql":
             accept_type = ACCEPT_TYPE_APPLICATION_SNOWFLAKE
         else:
@@ -556,6 +573,7 @@ class SnowflakeRestful:
         master_validity_in_seconds=None,
         id_token=None,
         mfa_token=None,
+        session_validity_in_seconds=None,
     ) -> None:
         """Updates session and master tokens and optionally temporary credential."""
         with self._lock_token:
@@ -564,6 +582,9 @@ class SnowflakeRestful:
             self._id_token = id_token
             self._mfa_token = mfa_token
             self._master_validity_in_seconds = master_validity_in_seconds
+            self._session_token_expires_at = _session_token_deadline(
+                session_validity_in_seconds
+            )
 
     def set_pat_and_external_session(
         self,
@@ -579,6 +600,43 @@ class SnowflakeRestful:
     def _renew_session(self):
         """Renew a session and master token."""
         return self._token_request(REQUEST_TYPE_RENEW)
+
+    def _session_token_expiring(self) -> bool:
+        expires_at = getattr(self, "_session_token_expires_at", None)
+        return (
+            expires_at is not None
+            and time.monotonic() >= expires_at - SESSION_TOKEN_RENEWAL_MARGIN_SECONDS
+        )
+
+    def _can_renew_session_proactively(self) -> bool:
+        return (
+            self._session_token_expiring()
+            and self.master_token is not None
+            and self._connection._authenticator != PAT_WITH_EXTERNAL_SESSION
+        )
+
+    def _renew_session_if_expiring(self) -> None:
+        """Renew the session token before it expires.
+
+        A request sent with an expired token is rejected with 390112 before the
+        server reads its body; for a large body the connection is reset while the
+        client is still sending, the 390112 reply is lost, and the request fails
+        with a TLS error instead of renewing the session.
+        """
+        if not self._can_renew_session_proactively():
+            return
+        with self._lock_renew:
+            if not self._session_token_expiring():
+                return
+            logger.debug("session token is about to expire; renewing it")
+            try:
+                self._renew_session()
+            except Exception:
+                logger.debug(
+                    "proactive session renewal failed; sending the request with "
+                    "the current token",
+                    exc_info=True,
+                )
 
     def _token_request(self, request_type):
         logger.debug(
@@ -616,6 +674,7 @@ class SnowflakeRestful:
                 ret["data"]["sessionToken"],
                 ret["data"].get("masterToken"),
                 master_validity_in_seconds=ret["data"].get("masterValidityInSeconds"),
+                session_validity_in_seconds=ret["data"].get("validityInSecondsST"),
             )
             logger.debug("updating session completed")
             return ret

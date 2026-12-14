@@ -8,6 +8,7 @@ Source code is also available at: https://github.com/snowflakedb/snowflake-conne
 
 # Release Notes
 - Upcoming release
+  - Renew the session token shortly before it expires, using the validity returned at login and on renewal. A multi-MiB request sent with an expired token could fail with errno 250003 (`SSLError("read error: Error([('system library', '', '')])")`): the server rejects the request before reading its body, the connection is reset while the body is still being sent, and the `390112` reply that would trigger a renewal is lost.
   - Raised the conda recipe's minimum certifi requirement to 2026.10.18 so conda installs no longer accept bundles that still include the compromised eMudhra trust anchors (SNOW-4354085).
   - Changed large-result chunk download retry and failure logs. They record the batch id, attempt, error type, host and path, and S3 request ids when the response has them. They no longer include the exception text or a traceback (SNOW-4404156).
   - Added connection parameters `log_query_text` and `log_query_parameters`, both off by default. When `log_query_text` is enabled, the INFO line is the statement with client-side placeholders left in place; bind values are written only when both parameters are enabled. Enabling either parameter can write confidential query text and bind values to logs (SNOW-2835375).

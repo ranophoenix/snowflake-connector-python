@@ -542,6 +542,7 @@ class Auth:
                 master_validity_in_seconds=ret["data"].get("masterValidityInSeconds"),
                 id_token=ret["data"].get("idToken"),
                 mfa_token=ret["data"].get("mfaToken"),
+                session_validity_in_seconds=ret["data"].get("validityInSeconds"),
             )
             self.write_temporary_credentials(
                 self._rest._host, user, session_parameters, ret, role=role or ""

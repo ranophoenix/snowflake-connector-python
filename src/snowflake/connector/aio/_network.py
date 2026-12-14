@@ -76,6 +76,7 @@ from ..network import (
 from ..network import SnowflakeRestful as SnowflakeRestfulSync
 from ..network import (
     SnowflakeRestfulJsonEncoder,
+    _session_token_deadline,
     get_http_retryable_error,
     is_econnreset_exception,
     is_login_request,
@@ -155,6 +156,7 @@ class SnowflakeRestful(SnowflakeRestfulSync):
     ):
         super().__init__(host, port, protocol, inject_client_pause, connection)
         self._lock_token = asyncio.Lock()
+        self._lock_renew = asyncio.Lock()
 
         if session_manager is None:
             session_manager = (
@@ -204,6 +206,8 @@ class SnowflakeRestful(SnowflakeRestfulSync):
                     "sqlstate": SQLSTATE_CONNECTION_NOT_EXISTS,
                 },
             )
+
+        await self._renew_session_if_expiring()
 
         if client == "sfsql":
             accept_type = ACCEPT_TYPE_APPLICATION_SNOWFLAKE
@@ -257,6 +261,7 @@ class SnowflakeRestful(SnowflakeRestfulSync):
         master_validity_in_seconds=None,
         id_token=None,
         mfa_token=None,
+        session_validity_in_seconds=None,
     ) -> None:
         """Updates session and master tokens and optionally temporary credential."""
         async with self._lock_token:
@@ -265,10 +270,30 @@ class SnowflakeRestful(SnowflakeRestfulSync):
             self._id_token = id_token
             self._mfa_token = mfa_token
             self._master_validity_in_seconds = master_validity_in_seconds
+            self._session_token_expires_at = _session_token_deadline(
+                session_validity_in_seconds
+            )
 
     async def _renew_session(self):
         """Renew a session and master token."""
         return await self._token_request(REQUEST_TYPE_RENEW)
+
+    async def _renew_session_if_expiring(self) -> None:
+        """Renew the session token before it expires (see the sync implementation)."""
+        if not self._can_renew_session_proactively():
+            return
+        async with self._lock_renew:
+            if not self._session_token_expiring():
+                return
+            logger.debug("session token is about to expire; renewing it")
+            try:
+                await self._renew_session()
+            except Exception:
+                logger.debug(
+                    "proactive session renewal failed; sending the request with "
+                    "the current token",
+                    exc_info=True,
+                )
 
     async def _token_request(self, request_type):
         logger.debug(
@@ -306,6 +331,7 @@ class SnowflakeRestful(SnowflakeRestfulSync):
                 ret["data"]["sessionToken"],
                 ret["data"].get("masterToken"),
                 master_validity_in_seconds=ret["data"].get("masterValidityInSeconds"),
+                session_validity_in_seconds=ret["data"].get("validityInSecondsST"),
             )
             logger.debug("updating session completed")
             return ret
